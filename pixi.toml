@@ -1,0 +1,113 @@
+[workspace]
+channels = ["https://prefix.dev/conda-forge"]
+platforms = ["linux-64", "linux-aarch64", "win-64", "osx-64", "osx-arm64"]
+preview = ["pixi-build"]
+
+# sync with rust-toolchain.toml
+[workspace.build-variants]
+rust_compiler_version = ["1.95.0"]
+
+[workspace.target.win.build-variants]
+c_compiler = ["vs2022"]
+cxx_compiler = ["vs2022"]
+
+[workspace.target.linux.build-variants]
+c_stdlib = ["sysroot"]
+c_stdlib_version = ["2.17"]
+
+[workspace.target.osx.build-variants]
+c_stdlib = ["macosx_deployment_target"]
+c_stdlib_version = ["11.0"]
+
+[workspace.dependencies]
+cargo-llvm-cov = ">=0.9.1,<0.10"
+c-compiler = ">=2.0.0,<3"
+kache = "==1.2.2"
+pixi-build-rust = ">=0.5.7,<0.6"
+rattler-build = ">=0.80.1,<0.81"
+rust = "~=1.95.0"
+rust-src = "~=1.95.0"
+sigtool = ">=0.1.3,<0.2"
+
+# ----------- #
+# Environment #
+# ----------- #
+
+## Features
+[feature.build.dependencies]
+# rattler-build to extract conda artifacts (via `rattler-build package extract`)
+rattler-build = { workspace = true }
+
+[feature.cache.dependencies]
+kache = { workspace = true }
+
+[feature.coverage.dependencies]
+cargo-llvm-cov = { workspace = true }
+
+[feature.compilers.dependencies]
+c-compiler = { workspace = true }
+rust = { workspace = true }
+rust-src = { workspace = true }
+
+## Environments
+# build (used by build.ps1)
+[environments.build]
+features = ["build"]
+
+# coverage
+[environments.coverage]
+features = ["compilers", "cache", "coverage"]
+
+# test
+[environments.test]
+features = ["compilers", "cache"]
+
+## Environments for local
+# dev: activate this env when the local environment does not have Rust toolchains
+[environments.dev]
+features = ["compilers", "cache", "coverage"]
+
+# default
+[tasks]
+build = { cmd = "cargo build", description = "Build in dev mode" }
+fmt = { cmd = "cargo fmt --all", description = "Code formatting" }
+lint = { cmd = "cargo clippy", description = "Code linting" }
+package = { cmd = "pixi build", description = "Build the package" }
+test = { cmd = "cargo test --locked", description = "Run tests" }
+cache-stats = { cmd = "kache stats --since 24h --full", description = "Show kache build cache statistics" }
+
+# -------- #
+# Package  #
+# -------- #
+[package]
+name = "hok"
+license = "Apache-2.0"
+
+[package.build-dependencies]
+kache = { workspace = true }
+
+[package.build-dependencies."if(osx)"]
+# Provides the `codesign` command used by rattler-build when cross-compiling.
+sigtool = { workspace = true }
+
+[package.build]
+backend = { name = "pixi-build-rust", workspace = true }
+secrets = ["KACHE_CACHE_DIR", "KACHE_RUNTIME_DIR", "CARGO_HOME"]
+
+[package.build.config]
+# The default profile is "release" and it doesn't need to be specified explicitly
+# but we explicitly set it here to provide a way to override it if needed, via
+# regex replacement in build.ps1.
+extra-args = ["--profile", "release"]
+env = { RUSTC_WRAPPER = "kache", KACHE_LOCAL_ONLY = "1" }
+
+[package.build.target.osx.config.env]
+# conda-forge cannot ship the macOS SDK; CI replaces this placeholder with the
+# absolute SDK path before cross-building.
+SDKROOT = "__MACOS_SDK_ROOT__"
+CONDA_BUILD_SYSROOT = "__MACOS_SDK_ROOT__"
+
+[package.build.target.win-arm64.config.env]
+# Use CMake to build aws-lc-sys, because conda's CFLAGS inject -O2 which
+# overrides the -O0 required by jitterentropy-base.c.
+AWS_LC_SYS_CMAKE_BUILDER = "1"

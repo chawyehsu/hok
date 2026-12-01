@@ -2,3 +2,7 @@
 flamegraph.svg
 bench.ps1
 sandbox.wsb
+
+# pixi environments
+.pixi
+/out
