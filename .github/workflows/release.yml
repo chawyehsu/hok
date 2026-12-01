@@ -22,3 +22,5 @@ jobs:
     steps:
       - name: Draft Release
         uses: chawyehsu/actions/create-release@39efbf77de6aa263da59da5e12ee36e2c1bb174e # v1.3.0
+        with:
+          checksums: true

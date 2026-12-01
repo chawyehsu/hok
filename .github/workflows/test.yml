@@ -13,44 +13,96 @@ on:
 permissions: {}
 
 jobs:
-  # format and lint check
   ci_style_check:
     name: Code Style Check
     # skip if it's a release commit to the main branch
     if: "!(github.event_name == 'push' && contains(github.event.head_commit.message, 'chore(main): release'))"
     runs-on: windows-latest
-    env:
-      SCCACHE_GHA_ENABLED: true
-      RUSTC_WRAPPER: sccache
     steps:
-      - name: Checkout Source
+      - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Cache Setup
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Setup Pixi
+        uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+        with:
+          run-install: false
 
       - name: Format Check
-        run: cargo fmt -- --check
-
-      - name: Clippy Check
-        run: cargo clippy
+        run: pixi run -e test fmt -- --check
 
   ci_test:
     name: Run Tests
     needs: ci_style_check
     runs-on: windows-latest
     env:
-      SCCACHE_GHA_ENABLED: true
-      RUSTC_WRAPPER: sccache
+      KACHE_CACHE_DIR: ${{ github.workspace }}/.kache
+      KACHE_RUNTIME_DIR: ${{ github.workspace }}/.kache-runtime
+      KACHE_LOCAL_ONLY: "1"
+      RUSTC_WRAPPER: kache
     steps:
-      - name: Checkout Source
+      - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Cache Setup
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - name: Compute cache epoch
+        id: cache-epoch
+        shell: bash
+        run: echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Pixi
+        uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+        with:
+          environments: test
+          cache: true
+          cache-write: ${{ github.ref == 'refs/heads/main' }}
+          cache-key: pixi-test-
+
+      # Restore the latest snapshot on every run. Only main saves, and the
+      # weekly epoch makes it at most one snapshot per job/platform per week
+      # instead of one per commit.
+      - name: Restore kache store
+        id: kache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .kache
+          key: kache-1.2.2-${{ runner.os }}-${{ runner.arch }}-tests-${{ hashFiles('Cargo.lock') }}-${{ steps.cache-epoch.outputs.week }}
+          restore-keys: |
+            kache-1.2.2-${{ runner.os }}-${{ runner.arch }}-tests-
+
+      - name: Restore cargo registry
+        id: cargo
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-
+
+      - name: Lint Check
+        run: pixi run -e test lint
 
       - name: Run Tests
-        run: cargo test --locked
+        run: pixi run -e test test
+
+      - name: Save kache store
+        if: success() && github.ref == 'refs/heads/main' && steps.kache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .kache
+          key: ${{ steps.kache.outputs.cache-primary-key }}
+
+      - name: Save cargo registry
+        if: success() && github.ref == 'refs/heads/main' && steps.cargo.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo
+          key: ${{ steps.cargo.outputs.cache-primary-key }}
+
+      - name: Check kache
+        if: always()
+        shell: bash
+        run: |
+          pixi run -e test cache-stats
+          pixi run -e test kache stats --since 24h --format github >> "$GITHUB_STEP_SUMMARY"
 
   ci_nightly_build:
     name: Build Nightly Artifacts
