@@ -61,16 +61,22 @@ Type 'hok help <command>' to get help for a specific command.
 
 ## Development
 
-Prerequisites: Git, Rust
+Prerequisites: Git, [pixi]
 
 ```sh
 # clone the repo
 git clone https://github.com/chawyehsu/hok
 cd hok
-# build
-cargo build
-# run and test
-cargo run -- help
+# install dependencies
+pixi install
+# dev build and run
+pixi run -e dev build
+pixi run -e dev cargo run -- help
+# run tests and lint
+pixi run -e test test
+pixi run -e test lint
+# enter the dev environment shell
+pixi shell -e dev
 ```
 
 ## Performance
@@ -160,3 +166,4 @@ For licenses of sub crates, see [COPYING](COPYING).
 [docs-url]: https://docs.rs/libscoop
 [简体中文]: https://chawyehsu.com/blog/reimplementing-scoop-in-rust
 [`scripts` directory]: scripts/benchmark/README.md
+[pixi]: https://pixi.sh
