@@ -52,6 +52,10 @@ $OutputDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPS
 # Intermediate build outputs (conda packages, staging trees) live under .pixi
 # so that $OutputDir contains only uploadable release artifacts.
 $PackageDir = Join-Path $PSScriptRoot '.pixi/output'
+# `pixi build` keeps its throwaway work tree (including the cargo target dir)
+# here. The PDB produced by `split-debuginfo = "packed"` never reaches the
+# conda package, so it has to be recovered from this tree.
+$BuildWorkRoot = Join-Path $PSScriptRoot '.pixi/bld'
 
 # Point kache's store and runtime directory at its per-user cache directory
 # and keep CARGO_HOME on the host. The pixi-build sandbox receives these
@@ -159,6 +163,33 @@ function Expand-CondaPackage {
     Invoke-RattlerBuild -Arguments @('package', 'extract', $PackageFile, '--dest', $Destination)
 }
 
+function Get-MatchingPdb {
+    param(
+        [Parameter(Mandatory)][string] $PackagedExecutable
+    )
+
+    if (-not (Test-Path -LiteralPath $BuildWorkRoot)) {
+        return $null
+    }
+
+    # `pixi build` runs cargo with --target-dir relative to its work tree:
+    # .pixi/bld/hok/<workspace-key>/work/target/<triple>/<profile>/hok.pdb
+    # Hash-match the sibling exe against the exe pulled from the conda package
+    # so the symbols provably come from the same compilation.
+    $expectedHash = (Get-FileHash -LiteralPath $PackagedExecutable -Algorithm SHA256).Hash
+    $candidates = Get-ChildItem -Path $BuildWorkRoot -Recurse -Filter 'hok.pdb' -File -ErrorAction SilentlyContinue
+    foreach ($candidate in $candidates) {
+        $siblingExe = Join-Path $candidate.DirectoryName 'hok.exe'
+        if (-not (Test-Path -LiteralPath $siblingExe)) {
+            continue
+        }
+        if ((Get-FileHash -LiteralPath $siblingExe -Algorithm SHA256).Hash -eq $expectedHash) {
+            return $candidate.FullName
+        }
+    }
+    return $null
+}
+
 function New-WindowsArtifacts {
     param(
         [Parameter(Mandatory)][string] $PackageFile,
@@ -178,9 +209,15 @@ function New-WindowsArtifacts {
     )
 
     if ($BuildType -eq 'release') {
-        $pdb = Join-Path $binDir 'hok.pdb'
-        if (-not (Test-Path -LiteralPath $pdb)) {
-            throw "No PDB found at $pdb."
+        $pdb = Get-MatchingPdb -PackagedExecutable (Join-Path $binDir 'hok.exe')
+        if (-not $pdb) {
+            throw @"
+No PDB matching the packaged hok.exe was found under '$BuildWorkRoot'.
+`pixi build` leaves debug symbols at
+'.pixi/bld/hok/<key>/work/target/$TargetTriple/release/hok.pdb'.
+Ensure pixi was not run with --clean and that the release profile keeps
+split-debuginfo = "packed".
+"@
         }
         $symbols = Join-Path $OutputDir "hok-$TargetTriple-symbols.zip"
         Compress-Archive -Force -DestinationPath $symbols -Path $pdb
