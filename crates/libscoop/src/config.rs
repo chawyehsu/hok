@@ -365,6 +365,63 @@ impl Config {
     pub(crate) fn pretty(&self) -> Fallible<String> {
         Ok(serde_json::to_string_pretty(&self.inner)?)
     }
+
+    /// Get the path of the `last_update` marker file.
+    ///
+    /// The marker in the Scoop root wins when it exists (opt-in, for portable
+    /// mode), otherwise the marker lives in the system temporary directory.
+    #[inline]
+    pub(crate) fn lastupdate_file(&self) -> PathBuf {
+        resolve_lastupdate_file(self.root_path(), &std::env::temp_dir())
+    }
+
+    /// Read the last update timestamp.
+    ///
+    /// The legacy config key, when present, always wins. Otherwise the
+    /// timestamp is read from the marker file.
+    pub(crate) fn get_lastupdate(&self) -> Option<String> {
+        self.get_lastupdate_in(&self.lastupdate_file())
+    }
+
+    fn get_lastupdate_in(&self, file: &Path) -> Option<String> {
+        if let Some(legacy) = self.inner.last_update.as_ref() {
+            return Some(legacy.clone());
+        }
+        std::fs::read_to_string(file)
+            .ok()
+            .map(|content| content.trim().to_owned())
+    }
+
+    /// Persist the last update timestamp.
+    ///
+    /// When the legacy config key is present it is updated in `config.json`,
+    /// preserving the old behavior. Otherwise the timestamp is written to the
+    /// marker file, leaving the config untouched. Removal of the legacy key
+    /// (`scoop config rm last_update`) opts into marker mode.
+    pub(crate) fn set_lastupdate(&mut self, time: &str) -> Fallible<()> {
+        let file = self.lastupdate_file();
+        self.set_lastupdate_in(&file, time)
+    }
+
+    fn set_lastupdate_in(&mut self, file: &Path, time: &str) -> Fallible<()> {
+        if self.inner.last_update.is_some() {
+            return self.set("last_update", time);
+        }
+
+        // Best effort: skip persisting on failure (e.g. no write access to the
+        // root marker).
+        let _ = std::fs::write(file, time);
+        Ok(())
+    }
+}
+
+/// Resolve the `last_update` marker file for the given Scoop root and temp dir.
+fn resolve_lastupdate_file(root: &Path, temp_dir: &Path) -> PathBuf {
+    let root_marker = root.join("lastupdate");
+    if root_marker.exists() {
+        return root_marker;
+    }
+    temp_dir.join("scoop_lastupdate")
 }
 
 impl Default for Config {
@@ -561,5 +618,129 @@ mod default {
     #[inline]
     pub(super) fn is_default_global_path<P: AsRef<Path>>(path: P) -> bool {
         is_default(global_path().as_path(), path.as_ref())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    const STAMP: &str = "2026-01-16T12:34:56.7890000+08:00";
+    const LEGACY_STAMP: &str = "2020-01-01T00:00:00.0000000+00:00";
+
+    fn config_at(root: &Path, path: &Path) -> Config {
+        Config {
+            path: path.to_owned(),
+            inner: serde_json::from_value(serde_json::json!({
+                "root_path": root.to_string_lossy(),
+            }))
+            .unwrap(),
+        }
+    }
+
+    #[test]
+    fn lastupdate_file_defaults_to_the_temp_dir() {
+        let scratch = TempDir::new().unwrap();
+        let file =
+            resolve_lastupdate_file(&scratch.path().join("root"), &scratch.path().join("temp"));
+        assert_eq!(file, scratch.path().join("temp/scoop_lastupdate"));
+    }
+
+    #[test]
+    fn lastupdate_file_prefers_the_root_marker() {
+        let scratch = TempDir::new().unwrap();
+        let root = scratch.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("lastupdate"), "").unwrap();
+
+        let file = resolve_lastupdate_file(&root, &scratch.path().join("temp"));
+        assert_eq!(file, root.join("lastupdate"));
+    }
+
+    #[test]
+    fn timestamp_round_trips_through_the_marker() {
+        let scratch = TempDir::new().unwrap();
+        let config_path = scratch.path().join("config.json");
+        let marker = scratch.path().join("temp/scoop_lastupdate");
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        let mut config = config_at(&scratch.path().join("root"), &config_path);
+
+        config.set_lastupdate_in(&marker, STAMP).unwrap();
+
+        assert_eq!(config.get_lastupdate_in(&marker).as_deref(), Some(STAMP));
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), STAMP);
+        assert!(!config_path.exists());
+    }
+
+    #[test]
+    fn marker_content_is_trimmed_when_read() {
+        let scratch = TempDir::new().unwrap();
+        let config = config_at(
+            &scratch.path().join("root"),
+            &scratch.path().join("config.json"),
+        );
+        let marker = scratch.path().join("scoop_lastupdate");
+        std::fs::write(&marker, format!("{STAMP}\n")).unwrap();
+
+        assert_eq!(config.get_lastupdate_in(&marker).as_deref(), Some(STAMP));
+    }
+
+    #[test]
+    fn public_setter_writes_the_root_marker() {
+        let scratch = TempDir::new().unwrap();
+        let root = scratch.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let root_marker = root.join("lastupdate");
+        std::fs::write(&root_marker, "").unwrap();
+        let config_path = scratch.path().join("config.json");
+        let mut config = config_at(&root, &config_path);
+
+        config.set_lastupdate(STAMP).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&root_marker).unwrap(), STAMP);
+        assert_eq!(config.get_lastupdate().as_deref(), Some(STAMP));
+        assert!(!config_path.exists());
+    }
+
+    #[test]
+    fn legacy_config_key_wins_and_is_updated_in_place() {
+        let scratch = TempDir::new().unwrap();
+        let config_path = scratch.path().join("config.json");
+        let mut config = config_at(&scratch.path().join("root"), &config_path);
+        config.inner.last_update = Some(LEGACY_STAMP.to_owned());
+        let marker = scratch.path().join("scoop_lastupdate");
+
+        assert_eq!(
+            config.get_lastupdate_in(&marker).as_deref(),
+            Some(LEGACY_STAMP)
+        );
+
+        config.set_lastupdate_in(&marker, STAMP).unwrap();
+
+        assert_eq!(config.inner.last_update.as_deref(), Some(STAMP));
+        assert_eq!(config.get_lastupdate_in(&marker).as_deref(), Some(STAMP));
+        assert!(!marker.exists());
+        assert!(config_path.exists());
+    }
+
+    #[test]
+    fn removing_the_legacy_key_opts_into_marker_mode() {
+        let scratch = TempDir::new().unwrap();
+        let config_path = scratch.path().join("config.json");
+        let mut config = config_at(&scratch.path().join("root"), &config_path);
+        config.inner.last_update = Some(LEGACY_STAMP.to_owned());
+        let marker = scratch.path().join("scoop_lastupdate");
+
+        config.set("last_update", "").unwrap();
+        assert!(config.inner.last_update.is_none());
+
+        config.set_lastupdate_in(&marker, STAMP).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), STAMP);
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+        assert!(written.get("last_update").is_none());
     }
 }

@@ -115,8 +115,9 @@ pub fn bucket_update(session: &Session) -> Fallible<()> {
         return Ok(());
     }
 
-    // Doing bucket update will update the last_update timestamp in the config.
-    // A mutable reference to the config is borrowed here.
+    // Doing bucket update will update the last_update timestamp, either in the
+    // config (legacy) or in the marker file. A mutable reference to the config
+    // is borrowed here.
     let mut config = session.config_mut()?;
     let any_bucket_updated = Arc::new(Mutex::new(false));
     let mut tasks = Vec::new();
@@ -172,7 +173,7 @@ pub fn bucket_update(session: &Session) -> Fallible<()> {
 
     if *any_bucket_updated.lock().unwrap() {
         let time = Utc::now().to_rfc3339_opts(SecondsFormat::Micros, false);
-        config.set("last_update", time.as_str())?;
+        config.set_lastupdate(time.as_str())?;
     }
 
     if let Some(tx) = emitter {
